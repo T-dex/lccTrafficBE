@@ -4,13 +4,13 @@ import { fileURLToPath } from "node:url";
 
 import { CONFIG } from "./lib/config.js";
 import {
-  cameraDelayMinutes,
+  cameraBreakdown,
   camerasForLcc,
   fetchCottonwoodSigns,
   scanCameras,
-  signDelayMinutes,
+  explainDelay,
 } from "./lib/analyzer.js";
-import { avgCameraCongestion, predictCanyon3h } from "./lib/forecast.js";
+import { fetchWeatherPlusHours, predictCanyon3h } from "./lib/forecast.js";
 import { geocodeAddress } from "./lib/nominatim.js";
 import { memo } from "./lib/memo.js";
 
@@ -56,47 +56,44 @@ function buildCanyonPayload(
     mouthToDest,
     homeToDestFreeflow,
     signs,
-    camExtra,
     camBreakdown,
-    signExtra,
-    signReasons,
+    delay,
     thresholdMinutes,
-    includeCameras,
   }
 ) {
   const cfg = CONFIG[canyon];
   const dest = cfg.destination;
-  const tail = cfg.tail_top_to_dest_minutes;
-  const clearTop = cfg.clear_canyon_top_minutes;
+  const tail = cfg.tail_top_to_dest_minutes; // calibrate if the UDOT sign stops short of dest
   const udotTopVal = udotLccTop(signs);
   const destName = dest.label;
   const canyonLabel = "LITTLE COTTONWOOD";
 
-  let estimateMin;
-  let methodNote;
-  if (udotTopVal != null) {
-    const canyonDrive = udotTopVal + tail;
-    estimateMin = Math.round((homeToMouth + canyonDrive + camExtra + signExtra) * 10) / 10;
-    methodNote =
-      `Home → ${canyonLabel} mouth (${Math.round(homeToMouth)} min) + ` +
-      `UDOT canyon-top sign (${udotTopVal} min) + ${destName} tail (~${tail} min) + adjustments`;
-  } else {
-    estimateMin = Math.round((homeToDestFreeflow + camExtra + signExtra) * 10) / 10;
-    methodNote = `UDOT ${canyonLabel} sign unavailable; free-flow routing + adjustments`;
-  }
+  const round = (n) => Math.round(n * 10) / 10;
+  const breakdown =
+    udotTopVal != null
+      ? [
+          { why: "Drive to the canyon mouth", minutes: round(homeToMouth) },
+          { why: `UDOT canyon time to ${destName}`, minutes: udotTopVal },
+          ...(tail ? [{ why: "Past the UDOT sign point", minutes: tail }] : []),
+        ]
+      : [{ why: `Clear-road drive to ${destName} (no UDOT time posted)`, minutes: round(homeToDestFreeflow) }];
+  breakdown.push(...delay.items);
 
-  const canyonForTop = udotTopVal != null ? udotTopVal : clearTop;
-  const minutesToTop = Math.round((homeToMouth + canyonForTop + camExtra * 0.5 + signExtra) * 10) / 10;
+  const estimateMin = round(breakdown.reduce((sum, r) => sum + r.minutes, 0));
+  const methodNote =
+    udotTopVal != null
+      ? "Uses the live UDOT canyon time. Any other added minutes are estimates."
+      : "No UDOT time posted, so added minutes are estimates.";
+  const confidence = udotTopVal != null ? "high" : "low";
 
-  let confidence = "medium";
-  if (udotTopVal != null && (!includeCameras || camBreakdown.length >= 4)) confidence = "high";
-  else if (udotTopVal == null) confidence = "low";
-
-  const overThreshold = estimateMin > thresholdMinutes;
+  const overThreshold = delay.closed || estimateMin > thresholdMinutes;
   const margin = Math.round((estimateMin - thresholdMinutes) * 10) / 10;
 
   let verdict, summary;
-  if (overThreshold) {
+  if (delay.closed) {
+    verdict = "closed";
+    summary = "Canyon closed or held. No reliable drive time; check UDOT.";
+  } else if (overThreshold) {
     verdict = "likely_long";
     summary = `Estimate ~${Math.round(estimateMin)} min — probably over ${thresholdMinutes} minutes.`;
   } else if (estimateMin > thresholdMinutes - 12) {
@@ -113,27 +110,28 @@ function buildCanyonPayload(
     destination_label: destName,
     threshold_minutes: thresholdMinutes,
     estimate_minutes: estimateMin,
-    minutes_to_top: minutesToTop,
+    minutes_to_top: estimateMin, // top of canyon == destination
     over_threshold: overThreshold,
     margin_minutes: margin,
     verdict,
     summary,
     confidence,
     method_note: methodNote,
+    breakdown,
     home: { label: homeLabel, lat: homeLat, lon: homeLon },
     segments: {
       home_to_canyon_mouth_min: Math.round(homeToMouth * 10) / 10,
       mouth_to_dest_freeflow_min: Math.round(mouthToDest * 10) / 10,
       home_to_dest_freeflow_min: Math.round(homeToDestFreeflow * 10) / 10,
       udot_top_min: udotTopVal,
-      camera_adjustment_min: camExtra,
-      sign_adjustment_min: Math.round(signExtra * 10) / 10,
+      camera_adjustment_min: 0, // kept for the legacy static page
+      sign_adjustment_min: delay.extra,
     },
     signs: {
       messages: signs.messages,
       lcc_top_minutes: signs.lcc_top_minutes,
       alerts: signs.alerts,
-      reasons: signReasons,
+      reasons: delay.items.map((r) => `${r.why} → +${r.minutes} min`),
     },
     cameras: camBreakdown,
   };
@@ -160,15 +158,9 @@ async function estimateLcc(
   ]);
 
   const camScores = includeCameras ? await scanCameras(signal) : [];
-  const [camExtra, camBreakdown] = cameraDelayMinutes(camScores, camerasForLcc());
-  const [signExtra, signReasons0] = signDelayMinutes(signs);
-  const signReasons = [...signReasons0];
-  const udotTopVal = udotLccTop(signs);
-  signReasons.unshift(
-    udotTopVal != null
-      ? `UDOT LCC canyon-top sign: ${udotTopVal} min`
-      : `UDOT LCC canyon-top sign: not posted`
-  );
+  const weather = await fetchWeatherPlusHours(dest.lat, dest.lon, 0, signal)
+    .then((w) => w.now.short_forecast)
+    .catch(() => ""); // weather only explains/guesses; never fail the estimate over it
 
   return buildCanyonPayload(canyon, {
     homeLabel,
@@ -178,12 +170,9 @@ async function estimateLcc(
     mouthToDest,
     homeToDestFreeflow: homeToDest,
     signs,
-    camExtra,
-    camBreakdown,
-    signExtra,
-    signReasons,
+    camBreakdown: cameraBreakdown(camScores, camerasForLcc()),
+    delay: explainDelay(signs, { weather }),
     thresholdMinutes,
-    includeCameras,
   });
 }
 
@@ -193,7 +182,6 @@ async function attachForecast(payload, signs, includeForecast, signal) {
     payload.forecast_3h = await predictCanyon3h("lcc", {
       udotTopMin: payload.segments.udot_top_min,
       signAlerts: signs.alerts,
-      avgCameraCongestion: avgCameraCongestion(payload.cameras),
       signal,
     });
   } catch (e) {
@@ -217,16 +205,9 @@ async function runForecast(body, signal) {
     if (!Number.isFinite(udotTopMin)) udotTopMin = null;
   }
   const signAlerts = Array.isArray(body.sign_alerts) ? body.sign_alerts.map(String) : [];
-  let avg = body.avg_camera_congestion;
-  if (avg === "" || avg === undefined) avg = null;
-  else {
-    avg = Number(avg);
-    if (!Number.isFinite(avg)) avg = null;
-  }
   return predictCanyon3h("lcc", {
     udotTopMin,
     signAlerts,
-    avgCameraCongestion: avg,
     hoursAhead,
     signal,
   });

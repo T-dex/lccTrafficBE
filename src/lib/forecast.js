@@ -118,7 +118,6 @@ export function skiTrafficTimePressure(date) {
 export function scoreCurrentTraffic({
   udotTopMin,
   clearTopMin,
-  avgCameraCongestion,
   signAlerts,
 }) {
   const factors = [];
@@ -129,11 +128,6 @@ export function scoreCurrentTraffic({
     score = Math.max(score, signScore);
     if (ratio >= 1.8) factors.push(`UDOT canyon sign ${udotTopMin} min (well above typical)`);
     else if (ratio >= 1.25) factors.push(`UDOT canyon sign ${udotTopMin} min (elevated)`);
-  }
-  if (avgCameraCongestion != null) {
-    score = Math.max(score, avgCameraCongestion);
-    if (avgCameraCongestion >= 0.55) factors.push("Cameras show heavy congestion now");
-    else if (avgCameraCongestion >= 0.35) factors.push("Cameras show moderate congestion now");
   }
   const closureWords = ["closure", "closed", "avalanche", "stop", "hold"];
   for (const alert of signAlerts) {
@@ -272,7 +266,7 @@ export async function fetchWeatherPlusHours(lat, lon, hoursAhead, signal) {
 
 export async function predictCanyon3h(
   canyon,
-  { udotTopMin, signAlerts, avgCameraCongestion, hoursAhead = 3, signal }
+  { udotTopMin, signAlerts, hoursAhead = 3, signal }
 ) {
   const cfg = CONFIG[canyon];
   const dest = cfg.destination;
@@ -282,7 +276,6 @@ export async function predictCanyon3h(
   const [trafficNow, tf] = scoreCurrentTraffic({
     udotTopMin,
     clearTopMin: clear,
-    avgCameraCongestion,
     signAlerts,
   });
   const [trafficTime, ttf] = skiTrafficTimePressure(target);
@@ -295,6 +288,9 @@ export async function predictCanyon3h(
     weather.factors,
     target
   );
+  if (hoursAhead <= 1 && signAlerts.some((a) => /closure|avalanche|hold/i.test(a))) {
+    Object.assign(fc, { status: "stopped", label: "Stopped" });
+  }
   return {
     status: fc.status,
     label: fc.label,
@@ -315,8 +311,3 @@ export async function predictCanyon3h(
   };
 }
 
-export function avgCameraCongestion(camBreakdown) {
-  if (!camBreakdown?.length) return null;
-  const vals = camBreakdown.map((c) => c.congestion);
-  return vals.reduce((a, b) => a + b, 0) / vals.length;
-}

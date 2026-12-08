@@ -1,6 +1,7 @@
 import sharp from "sharp";
 import { CONFIG } from "./config.js";
 import { memo } from "./memo.js";
+import { skiTrafficTimePressure } from "./forecast.js";
 
 const COTTONWOOD_URL =
   process.env.COTTONWOOD_ROAD_INFO_URL || "https://cottonwoodcanyons.udot.utah.gov/road-information/";
@@ -12,35 +13,108 @@ function cameraUrl(cam) {
   return UDOT_CCTV.replace("{id}", String(cam.id));
 }
 
+// Labels containing closure / avalanche / hold are also matched by forecast.js.
+const CLOSURE = "Road closure mentioned on sign";
+const AVALANCHE = "Avalanche control / safety";
+const HOLD = "Stop / hold";
+const CRASH = "Crash reported";
+const DELAY = "Delay warning";
+const SLOW = "Slow traffic";
+const TRACTION = "Traction restriction";
+const BLOCKING = [CLOSURE, AVALANCHE, HOLD];
+
+const SIGN_RULES = [
+  [CLOSURE, /\bCLOS(ED|URE)\b/],
+  [AVALANCHE, /\bAVALANCHE (CONTROL|WORK)\b/], // not the permanent "avalanche area" signs
+  [HOLD, /\b(TRAFFIC|ROAD) HOLD\b|\bSTOPPED TRAFFIC\b/],
+  [CRASH, /\b(CRASH|ACCIDENT)\b/],
+  [DELAY, /\bDELAYS?\b/],
+  [SLOW, /\bSLOW\b(?! DOWN)/],
+  [TRACTION, /\b(TRACTION|CHAINS?|4WD|SNOW TIRES?)\b/],
+];
+const NOT_THE_ROAD = /\b(PARKING|LOTS?|TRAILHEADS?|LANES?|SHOULDERS?)( (IS|ARE))? (CLOSED|FULL)\b/g;
+const NOT_YET = /\b(PLANNED|POSSIBLE)\b|^(?!.*\bUNTIL\b).*\bTOMORROW\b/;
+
+/** The part of a sign that is about Little Cottonwood. A sign naming no canyon counts. */
+function lccText(upper) {
+  if (upper.includes("LITTLE COTTONWOOD")) {
+    return upper
+      .split(/(?=(?:BIG|LITTLE) COTTONWOOD)/)
+      .filter((c) => !c.startsWith("BIG COTTONWOOD"))
+      .join(" ");
+  }
+  return upper.includes("BIG COTTONWOOD") ? "" : upper;
+}
+
 /** @param {string} html */
 export function parseSigns(html) {
   const messages = [];
+  const alerts = new Set();
+  const notices = [];
   let lccTopMinutes = null;
-  const alerts = [];
   const blockRe = /<div class="message-sign"[^>]*>(.*?)<\/div>/gis;
   let m;
   while ((m = blockRe.exec(html)) !== null) {
-    let text = m[1].replace(/<[^>]+>/g, "\n");
-    text = text.replace(/\s+/g, " ").trim();
+    const text = m[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
     if (!text || text.toUpperCase() === "NO_MESSAGE") continue;
     messages.push(text);
-    const upper = text.toUpperCase();
-    const lcc = upper.match(/LITTLE\s+COTTONWOOD.*?(\d+)\s*MIN/);
-    if (lcc) lccTopMinutes = parseInt(lcc[1], 10);
-    const kwMap = [
-      ["CLOSED", "Road closure mentioned on sign"],
-      ["AVALANCHE", "Avalanche control / safety"],
-      ["CHAIN", "Chain requirement"],
-      ["DELAY", "Delay warning"],
-      ["SLOW", "Slow traffic"],
-      ["STOP", "Stop / hold"],
-      ["TIRE", "Traction restriction"],
-    ];
-    for (const [kw, label] of kwMap) {
-      if (upper.includes(kw)) alerts.push(label);
+    const lcc = lccText(text.toUpperCase());
+    const time = lcc.match(/LITTLE COTTONWOOD.*?(\d+)\s*MIN/);
+    if (time) lccTopMinutes = parseInt(time[1], 10);
+    const road = lcc.replace(NOT_THE_ROAD, "");
+    let matched = false;
+    for (const [label, re] of SIGN_RULES) {
+      if (!re.test(road)) continue;
+      matched = true;
+      if (BLOCKING.includes(label) && NOT_YET.test(road)) notices.push(`Heads-up on sign: ${text}`);
+      else alerts.add(label);
     }
+    // Never silently drop wording the rules don't know: show it, add no time.
+    const rest = lcc.replace(/(BIG|LITTLE) COTTONWOOD( CANYON)? TOP \d+\s*MIN/g, "");
+    if (!matched && /[A-Z]/.test(rest)) notices.push(`UDOT sign: ${text}`);
   }
-  return { messages, lcc_top_minutes: lccTopMinutes, alerts };
+  return { messages, lcc_top_minutes: lccTopMinutes, alerts: [...alerts], notices };
+}
+
+/**
+ * What might slow the trip, why, and how many minutes to add.
+ * A posted UDOT time already measures traffic, so then only the traction law adds time.
+ * ponytail: minute values are hand-picked; tune them against logged real drives.
+ */
+export function explainDelay(signs, { weather = "", date = new Date() } = {}) {
+  const posted = signs.lcc_top_minutes != null;
+  const has = (a) => signs.alerts.includes(a);
+  const guess = (min) => (posted ? 0 : min);
+
+  const road = [];
+  if (has(TRACTION)) road.push({ why: "Traction law posted", minutes: 8 });
+  if (/snow|blizzard|sleet|freezing|wintry/i.test(weather) && !/chance/i.test(weather)) {
+    const severe = /heavy|blizzard|blowing|freezing rain/i.test(weather);
+    road.push({ why: `Weather at the top: ${weather}`, minutes: guess(severe ? 20 : 10) });
+  }
+
+  const traffic = [];
+  for (const [label, min] of [[DELAY, 20], [CRASH, 15], [SLOW, 12]]) {
+    if (has(label)) traffic.push({ why: label, minutes: guess(min) });
+  }
+  // Uphill trips only care about the morning rush.
+  const [rush, [rushWhy]] = skiTrafficTimePressure(date);
+  if (rush >= 0.5 && /morning/i.test(rushWhy)) {
+    traffic.push({ why: rushWhy, minutes: guess(rush >= 0.7 ? 10 : 5) });
+  }
+
+  // Overlapping causes don't stack: only the worst of each group adds time.
+  const items = [road, traffic].flatMap((group) =>
+    group.sort((a, b) => b.minutes - a.minutes).map((r, i) => (i ? { ...r, minutes: 0 } : r))
+  );
+  const blocking = signs.alerts.filter((a) => BLOCKING.includes(a));
+  for (const why of [...blocking, ...(signs.notices ?? [])]) items.push({ why, minutes: 0 });
+
+  return {
+    closed: blocking.length > 0,
+    extra: items.reduce((sum, r) => sum + r.minutes, 0),
+    items,
+  };
 }
 
 export function fetchCottonwoodSigns(signal) {
@@ -194,50 +268,16 @@ export async function scanCameras(signal) {
   return cameraScanInFlight;
 }
 
-export function cameraDelayMinutes(scores, camsConfig) {
+/** Camera list for display. Scores are not used for drive time. */
+export function cameraBreakdown(scores, camsConfig) {
   const byId = Object.fromEntries(camsConfig.map((c) => [String(c.id), c]));
-  let weighted = 0;
-  let weightSum = 0;
-  const breakdown = [];
-  for (const s of scores) {
-    const cfg = byId[s.id];
-    if (!cfg) continue;
-    const w = cfg.weight ?? 1;
-    const mp = cfg.mp ?? 0;
-    const mpFactor = 1 + Math.max(0, 12 - mp) * 0.04;
-    weighted += s.congestion * w * mpFactor;
-    weightSum += w * mpFactor;
-    breakdown.push({
+  return scores
+    .filter((s) => byId[s.id])
+    .map((s) => ({
       id: s.id,
       label: s.label,
       congestion: Math.round(s.congestion * 100) / 100,
       detail: s.detail,
       image_url: s.image_url,
-      weight: w,
-    });
-  }
-  if (weightSum <= 0) return [0, breakdown];
-  const avg = weighted / weightSum;
-  const extra = Math.max(0, (avg - 0.2) * 32);
-  return [Math.round(extra * 10) / 10, breakdown];
-}
-
-export function signDelayMinutes(signs) {
-  const reasons = [];
-  let extra = 0;
-  const alertPenalty = {
-    "Road closure mentioned on sign": 45,
-    "Avalanche control / safety": 35,
-    "Stop / hold": 30,
-    "Delay warning": 20,
-    "Slow traffic": 12,
-    "Chain requirement": 8,
-    "Traction restriction": 8,
-  };
-  for (const alert of signs.alerts) {
-    const p = alertPenalty[alert] ?? 10;
-    extra += p;
-    reasons.push(`${alert} → +${p} min`);
-  }
-  return [extra, reasons];
+    }));
 }

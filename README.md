@@ -14,18 +14,20 @@ flowchart TD
     G --> R1[Home → canyon mouth<br/>OSRM]
     S[UDOT canyon-top sign] --> E
     R1 --> E[Estimate]
-    T[Canyon top → Alta<br/>~8 min] --> E
-    C[Camera congestion<br/>adjustment] --> E
-    AL[Sign alerts<br/>penalties] --> E
+    AL[Sign and weather<br/>reasons] --> E
     E --> V{Under 90 min?}
 ```
 
-**Estimate = home → canyon mouth + UDOT canyon-top sign + top → Alta + camera adjustment + alert penalties**
+**Estimate = home → canyon mouth + UDOT canyon-top time + any added minutes (below)**
 
-- **Routing:** OSRM gives free-flow times for home → mouth, mouth → Alta and home → Alta.
+The destination, and the "top of the canyon", is the Albion Grill.
+
+- **Routing:** OSRM gives free-flow times for home → mouth, mouth → Albion Grill and home → Albion Grill.
 - **UDOT sign:** the Cottonwood Canyons road-information page is parsed for the Little Cottonwood travel-time sign. If no time is posted, the estimate falls back to free-flow routing and confidence drops to *low*.
-- **Sign alerts:** keywords on the signs add time: closure (+45 min), avalanche control (+35), stop/hold (+30), delay (+20), slow traffic (+12), chains or traction law (+8).
-- **Verdict:** compares the total against a threshold (90 minutes by default, adjustable 30–240) and returns *likely OK*, *borderline* or *likely long*, along with the segment breakdown and the reasons behind each adjustment.
+- **Added minutes:** a posted UDOT time already measures traffic, so only a traction or chain law adds to it (+8). With no posted time, estimates are added for snow (+10, heavy +20), a morning rush (+5 or +10), and delay (+20), crash (+15) or slow-traffic (+12) signs. Only the worst road cause and the worst traffic cause count. These values are hand-picked.
+- **Closures:** a closure, avalanche control or traffic hold returns a `closed` verdict instead of added minutes.
+- **Why:** the response's `breakdown` lists each part of the total with its reason.
+- **Verdict:** otherwise compares the total against a threshold (90 minutes by default, adjustable 30–240): *likely OK*, *borderline* or *likely long*.
 
 ## Scoring traffic cameras without machine learning
 
@@ -36,13 +38,13 @@ Each UDOT camera image is fetched and scored for congestion using [sharp](https:
 3. Compute **edge density** (gradient magnitude) and **contrast** (pixel standard deviation). More cars means more edges and more variation.
 4. Combine into a 0–1 congestion score, with special handling for washed-out frames (snow glare or night) so they don't read as empty roads.
 
-Scores are averaged across cameras using per-camera weights, with cameras lower in the canyon (where the line forms) weighted more heavily. The weighted average converts to extra minutes. Camera IDs, mileposts and weights live in [`cameras.json`](cameras.json).
+The scores label the camera pictures only. They do not change the drive time or the outlook, because snow, trees and rocks can read as traffic. Camera IDs live in [`cameras.json`](cameras.json).
 
 ## 3-hour canyon outlook
 
 `POST /api/forecast` predicts *Normal*, *Slower* or *Stopped* for up to 4 hours ahead by blending:
 
-- **Current traffic** (UDOT sign vs. clear-road time, camera congestion, closure alerts)
+- **Current traffic** (UDOT sign vs. clear-road time, closure alerts)
 - **Time-of-day ski pressure** in Mountain Time (weekend mornings, afternoon departure rush, Friday evenings, weekday commutes)
 - **Weather risk** from the National Weather Service hourly forecast for Alta (snow, wind, precipitation chance, cold with wintry precipitation)
 
@@ -67,7 +69,7 @@ A small `memo` helper ([`src/lib/memo.js`](src/lib/memo.js)) shares in-flight pr
 | Method | Path | Description |
 | --- | --- | --- |
 | `POST` | `/api/estimate` | Full estimate. Body: `address` (required), optional `home_lat`/`home_lon`, `threshold_minutes`, `include_cameras`, `include_forecast` |
-| `POST` | `/api/forecast` | Canyon outlook. Body: `hours_ahead` (0–4), optional `udot_top_min`, `sign_alerts`, `avg_camera_congestion` |
+| `POST` | `/api/forecast` | Canyon outlook. Body: `hours_ahead` (0–4), optional `udot_top_min`, `sign_alerts` |
 | `GET` | `/api/quick?address=…` | Lightweight estimate without camera scans |
 | `GET` | `/api/health` | Health check |
 

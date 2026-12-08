@@ -1,15 +1,11 @@
 {
   "source": "https://cottonwoodcanyons.udot.utah.gov/road-information/",
   "lcc": {
-    "destination": { "lat": 40.588, "lon": -111.638, "label": "Alta Ski Area" },
-    "canyon_mouth": { "lat": 40.623, "lon": -111.798, "label": "LCC mouth (6200 S area)" },
-    "clear_canyon_top_minutes": 15,
-    "tail_top_to_dest_minutes": 8
+    "destination": { "lat": 40.5908097, "lon": -111.6282132, "label": "Albion Grill" },
+    "canyon_mouth": { "lat": 40.572406, "lon": -111.777002, "label": "LCC mouth (Little Cottonwood Road)" },
+    "clear_canyon_top_minutes": 18,
+    "tail_top_to_dest_minutes": 0
   },
-  "alta": { "lat": 40.588, "lon": -111.638, "label": "Alta Ski Area" },
-  "canyon_mouth": { "lat": 40.623, "lon": -111.798, "label": "LCC mouth (6200 S area)" },
-  "clear_canyon_top_minutes": 15,
-  "tail_top_to_alta_minutes": 8,
   "lcc_cameras": [
     { "id": "124681", "mp": 0, "label": "Mouth — LCC Rd @ SR-209", "weight": 1.4 },
     { "id": "124398", "mp": 5.96, "label": "Upper Vault MP 5.96", "weight": 1.2 },
